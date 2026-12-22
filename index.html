@@ -1,0 +1,179 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Chat TTS Widget</title>
+<style>
+  html,body{margin:0;background:transparent;font-family:system-ui,sans-serif;color:#fff}
+  #bubble{position:fixed;left:12px;right:12px;bottom:12px;padding:12px 16px;border-radius:14px;background:rgba(20,20,30,.85);font-size:22px;overflow-wrap:anywhere;opacity:0;transition:opacity .3s}
+  #bubble.on{opacity:1}
+  #name{font-weight:700;color:#8fd3ff;margin-right:8px}
+  #status{position:fixed;top:8px;left:8px;font-size:13px;background:rgba(0,0,0,.7);padding:4px 8px;border-radius:6px}
+  #setup{display:none;max-width:420px;margin:0 auto;padding:20px;background:#181822;min-height:100vh;box-sizing:border-box}
+  label{display:block;margin:12px 0 4px}
+  input,select,button,textarea{width:100%;box-sizing:border-box;padding:10px;font-size:16px;border-radius:8px;border:1px solid #555}
+  button{margin-top:14px;cursor:pointer}
+</style>
+</head>
+<body>
+<div id="setup">
+  <h2>Chat TTS setup</h2>
+  <label>Platform</label>
+  <select id="platform"><option value="twitch">Twitch</option><option value="youtube">YouTube</option></select>
+  <label id="chLabel">Twitch channel name</label><input id="channel">
+  <div id="keyRow" hidden><label>YouTube Data API key</label><input id="key"></div>
+  <label>Read messages from</label>
+  <select id="who"><option value="owner">Broadcaster only</option><option value="all">Everyone</option></select>
+  <label>Voice language</label>
+  <select id="lang"><option value="en-GB">English (UK)</option><option value="en-US">English (US)</option><option value="cy">Welsh</option><option value="es">Spanish</option><option value="fr">French</option><option value="pt-BR">Portuguese (Brazil)</option><option value="ko">Korean</option><option value="ja">Japanese</option><option value="id">Indonesian</option><option value="tl">Filipino</option></select>
+  <button id="test">Test voice</button>
+  <button id="make">Make my widget link</button>
+  <label>Paste this into PRISM's web widget</label><textarea id="out" rows="4" readonly></textarea>
+</div>
+<div id="status"></div>
+<div id="bubble"><span id="name"></span><span id="text"></span></div>
+
+<script>
+const $ = id => document.getElementById(id);
+const q = new URLSearchParams(location.search);
+const channel = (q.get('twitch') || '').trim().replace(/^[@#]/, '').toLowerCase();
+const video = q.get('yt'), key = q.get('key');
+const everyone = q.get('who') === 'all';
+let lang = q.get('lang') || 'en-GB';
+
+function status(msg, hide) {
+  const s = $('status');
+  s.textContent = msg; s.hidden = false;
+  if (hide) setTimeout(() => s.hidden = true, 4000);
+}
+
+/* ---------- speech ---------- */
+const queue = [];
+let busy = false;
+const player = new Audio();
+
+function enqueue(name, text) {
+  text = text.replace(/https?:\/\/\S+/g, 'link').trim();
+  if (!text || text.startsWith('!')) return;          // skip bot commands
+  if (queue.length >= 20) queue.shift();              // don't fall far behind
+  queue.push({ name, text: text.slice(0, 300) });
+  next();
+}
+
+async function next() {
+  if (busy || !queue.length) return;
+  busy = true;
+  const { name, text } = queue.shift();
+  $('name').textContent = name; $('text').textContent = text;
+  $('bubble').classList.add('on');
+  const spoken = everyone ? name + ' says ' + text : text;
+  for (const part of spoken.match(/[\s\S]{1,180}(\s|$)|[\s\S]{1,180}/g)) await say(part);
+  $('bubble').classList.remove('on');
+  setTimeout(() => { busy = false; next(); }, 400);
+}
+
+// Online voice first, because many streaming apps have no built-in speech engine.
+function say(text) {
+  return new Promise(resolve => {
+    let done = false, fellBack = false;
+    const finish = () => { if (!done) { done = true; clearTimeout(timer); resolve(); } };
+    const timer = setTimeout(() => { player.pause(); finish(); }, 20000);
+    const fallback = () => {
+      if (done || fellBack) return;
+      fellBack = true;
+      if (!window.speechSynthesis) { status('No voice available here (or tap the screen once)'); return finish(); }
+      const u = new SpeechSynthesisUtterance(text);
+      u.lang = lang; u.onend = u.onerror = finish;
+      speechSynthesis.speak(u);
+    };
+    player.onended = finish;
+    player.onerror = fallback;
+    player.src = 'https://translate.google.com/translate_tts?ie=UTF-8&client=tw-ob&tl=' +
+      encodeURIComponent(lang) + '&q=' + encodeURIComponent(text);
+    player.play().catch(fallback);
+  });
+}
+
+/* ---------- Twitch (no login needed) ---------- */
+function twitch() {
+  const ws = new WebSocket('wss://irc-ws.chat.twitch.tv:443');
+  ws.onopen = () => {
+    ws.send('CAP REQ :twitch.tv/tags');
+    ws.send('NICK justinfan' + Math.floor(10000 + Math.random() * 80000));
+    ws.send('JOIN #' + channel);
+    status('Connected to Twitch: ' + channel, true);
+  };
+  ws.onmessage = e => e.data.split('\r\n').forEach(line => {
+    if (line.startsWith('PING')) return ws.send('PONG :tmi.twitch.tv');
+    const m = line.match(/^@(\S+) :(\w+)!\S+ PRIVMSG #\w+ :(.*)$/);
+    if (!m) return;
+    const tags = Object.fromEntries(m[1].split(';').map(t => t.split('=')));
+    const owner = m[2] === channel || (tags.badges || '').includes('broadcaster/');
+    if (everyone || owner) enqueue(tags['display-name'] || m[2], m[3].replace(/^\u0001ACTION |\u0001$/g, ''));
+  });
+  ws.onclose = () => { status('Reconnecting...'); setTimeout(twitch, 5000); };
+}
+
+/* ---------- YouTube (needs an API key) ---------- */
+async function api(path, params) {
+  const r = await fetch('https://www.googleapis.com/youtube/v3/' + path + '?' + new URLSearchParams({ ...params, key }));
+  const data = await r.json();
+  if (!r.ok) throw new Error(data.error?.message || r.status);
+  return data;
+}
+
+async function youtube() {
+  let chatId, pageToken, first = true;
+  const poll = async () => {
+    let wait = 10000;                                  // 10s or more saves daily quota
+    try {
+      if (!chatId) {
+        const v = await api('videos', { part: 'liveStreamingDetails', id: video });
+        chatId = v.items?.[0]?.liveStreamingDetails?.activeLiveChatId;
+        if (!chatId) throw new Error('no live chat yet. Is the stream live?');
+        status('Connected to YouTube chat', true);
+      }
+      const params = { part: 'snippet,authorDetails', liveChatId: chatId };
+      if (pageToken) params.pageToken = pageToken;
+      const d = await api('liveChat/messages', params);
+      pageToken = d.nextPageToken;
+      if (!first) d.items.forEach(i => {                // skip old history
+        if (everyone || i.authorDetails.isChatOwner)
+          enqueue(i.authorDetails.displayName, i.snippet.displayMessage || '');
+      });
+      first = false;
+      wait = Math.max(wait, d.pollingIntervalMillis || 0);
+    } catch (err) { status('YouTube: ' + err.message); wait = 30000; }
+    setTimeout(poll, wait);
+  };
+  poll();
+}
+
+/* ---------- start ---------- */
+document.addEventListener('click', () => { if (queue.length) next(); });
+
+if (channel) twitch();
+else if (video && key) youtube();
+else {
+  $('setup').style.display = 'block';
+  $('status').hidden = true;
+  $('platform').onchange = () => {
+    const yt = $('platform').value === 'youtube';
+    $('keyRow').hidden = !yt;
+    $('chLabel').textContent = yt ? 'YouTube live video ID (the part after v=)' : 'Twitch channel name';
+  };
+  $('test').onclick = () => { lang = $('lang').value; enqueue('Test', 'Hello, this is your chat voice.'); };
+  $('make').onclick = () => {
+    const p = new URLSearchParams({ who: $('who').value, lang: $('lang').value });
+    const val = $('channel').value.trim();
+    if ($('platform').value === 'youtube') { p.set('yt', val); p.set('key', $('key').value.trim()); }
+    else p.set('twitch', val);
+    $('out').value = location.origin + location.pathname + '?' + p;
+    $('out').select();
+  };
+}
+</script>
+</body>
+</html>
